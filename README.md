@@ -34,9 +34,10 @@ codesign --force --deep -s - /Applications/Huyuuu.app
 ### B. ソースから起動する
 
 ```
-git clone https://github.com/<ユーザー名>/<リポジトリ名>.git
-cd <リポジトリ名>
-./start.command
+git clone https://github.com/yuri-morinaga/huyuuu.git
+cd huyuuu
+npm install
+npm start
 ```
 
 - 1行目:ソースを取得します。

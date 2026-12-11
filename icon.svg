@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<rect x="100" y="100" width="824" height="824" rx="185" fill="#fff4dc"/>
+<g transform="translate(512 540) scale(4.3) translate(-80 -95)">
+      <!-- しっぽ -->
+      <g class="tail">
+        <path d="M118 150 Q150 140 146 112" stroke="#f0a64a" stroke-width="7" fill="none" stroke-linecap="round"/>
+        <circle cx="146" cy="108" r="9" fill="#c96a1e"/>
+      </g>
+      <!-- からだ -->
+      <ellipse cx="80" cy="148" rx="40" ry="28" fill="#f7c35f"/>
+      <ellipse cx="80" cy="154" rx="24" ry="17" fill="#fde5b0"/>
+      <ellipse cx="58" cy="172" rx="12" ry="7" fill="#f0b04a"/>
+      <ellipse cx="102" cy="172" rx="12" ry="7" fill="#f0b04a"/>
+      <!-- たてがみ -->
+      <g class="mane">
+        <g fill="#d9772a">
+          <circle cx="80" cy="18" r="17"/><circle cx="108" cy="26" r="17"/><circle cx="126" cy="48" r="17"/>
+          <circle cx="132" cy="76" r="17"/><circle cx="124" cy="102" r="17"/><circle cx="104" cy="118" r="17"/>
+          <circle cx="80" cy="124" r="17"/><circle cx="56" cy="118" r="17"/><circle cx="36" cy="102" r="17"/>
+          <circle cx="28" cy="76" r="17"/><circle cx="34" cy="48" r="17"/><circle cx="52" cy="26" r="17"/>
+        </g>
+        <circle cx="80" cy="72" r="50" fill="#e98b33"/>
+      </g>
+      <!-- みみ -->
+      <circle cx="46" cy="36" r="12" fill="#f7c35f"/><circle cx="46" cy="36" r="6" fill="#f6a7a0"/>
+      <circle cx="114" cy="36" r="12" fill="#f7c35f"/><circle cx="114" cy="36" r="6" fill="#f6a7a0"/>
+      <!-- かお -->
+      <circle cx="80" cy="74" r="40" fill="#f7c35f"/>
+      <ellipse cx="80" cy="90" rx="20" ry="14" fill="#fde5b0"/>
+      <!-- め -->
+      <g class="eye"><ellipse cx="64" cy="70" rx="6" ry="7.5" fill="#3b2a1a"/><circle cx="66" cy="67" r="2.2" fill="#fff"/></g>
+      <g class="eye"><ellipse cx="96" cy="70" rx="6" ry="7.5" fill="#3b2a1a"/><circle cx="98" cy="67" r="2.2" fill="#fff"/></g>
+      <!-- ほっぺ -->
+      <ellipse cx="52" cy="86" rx="7" ry="4.5" fill="#f6a7a0" opacity=".8"/>
+      <ellipse cx="108" cy="86" rx="7" ry="4.5" fill="#f6a7a0" opacity=".8"/>
+      <!-- はな・くち -->
+      <path d="M74 82 Q80 79 86 82 Q80 90 74 82Z" fill="#7a4a2a"/>
+      <path class="mouth-n" d="M80 88 Q80 94 74 95 M80 88 Q80 94 86 95" stroke="#7a4a2a" stroke-width="2" fill="none" stroke-linecap="round"/>
+      <path class="mouth-h" style="display:none" d="M72 91 Q80 103 88 91Z" fill="#c9524a"/>
+      <!-- 休憩中のZ -->
+      
+    </g></svg>

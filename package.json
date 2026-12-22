@@ -2,11 +2,10 @@
   "name": "huyuuu",
   "productName": "Huyuuu",
   "version": "1.0.0",
-  "description": "デスクトップにふわふわ浮かぶ相棒。出勤・退勤のうっかり防止、タイマー、リマインド、会議のお知らせ。",
+  "description": "デスクトップに浮かぶ相棒",
   "main": "main.js",
   "scripts": {
-    "start": "electron .",
-    "build:mac": "electron-packager . Huyuuu --platform=darwin --arch=arm64 --icon=icon.icns --out=dist --overwrite --ignore=\"^/(dist|icon\\.svg|tray\\.svg|icon\\.png|extend\\.plist)$\" --extend-info=extend.plist"
+    "start": "electron ."
   },
   "devDependencies": {
     "@electron/packager": "^20.3.1",
@@ -15,6 +14,5 @@
   },
   "dependencies": {
     "node-ical": "^0.27.7"
-  },
-  "license": "UNLICENSED"
+  }
 }

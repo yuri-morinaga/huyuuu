@@ -60,6 +60,11 @@
   // ライオンは最初から画面にあるものを使う
   CHARS.lion = { name: 'ライオン', svg: $('lionSvg').innerHTML };
   const ORDER = ['lion', 'cat', 'dog', 'penguin', 'bear'];
+  // 自分の画像は3つまで。1つ目は、前の版と同じ名前で保存してあるので、そのまま引き継がれる
+  const SLOTS = { custom: '', custom2: '-2', custom3: '-3' }, CKEYS = Object.keys(SLOTS), CNAME = { custom: 'マイキャラ1', custom2: 'マイキャラ2', custom3: 'マイキャラ3' };
+  const isCustom = ch => CKEYS.includes(ch);
+  const kImg = sl => 'hb-img-normal' + sl, kFace = sl => 'hb-face' + sl, kTried = sl => 'hb-face-tried' + sl, kOff = sl => 'hb-blink-off' + sl;
+  let editKey = isCustom(get('hb-char')) ? get('hb-char') : 'custom';      // いま設定画面で見ている枠
 
   /* ---------- 表示の切り替え ---------- */
   const SCENES = [['normal', 'ふだん'], ['grab', 'つかまれたとき'], ['remind', 'お知らせのとき'], ['happy', 'よろこんだとき']];
@@ -67,21 +72,26 @@
   let shown = '';
   const scene = () => { const c = document.body.classList;
     return c.contains('grabbed') ? 'grab' : c.contains('reminding') ? 'remind' : c.contains('happy') ? 'happy' : 'normal'; };
-  const imgOf = () => get('hb-img-normal');
   let trayKey = '';
   function render() {
     const ch = get('hb-char') || 'lion';
-    const tk = ch + (ch === 'custom' ? (get('hb-img-normal') || '').length : ''); if (tk !== trayKey && typeof pushTray === 'function') { trayKey = tk; setTimeout(pushTray, 0); }
-    if (ch === 'custom' && get('hb-img-normal')) {
-      const src = imgOf(scene()), sig = 'img|' + src.length + '|' + get('hb-face') + '|' + get('hb-blink-off');
+    const tk = ch + (isCustom(ch) ? (get(kImg(SLOTS[ch])) || '').length : ''); if (tk !== trayKey && typeof pushTray === 'function') { trayKey = tk; setTimeout(pushTray, 0); }
+    if (isCustom(ch) && get(kImg(SLOTS[ch]))) {
+      const sl = SLOTS[ch], src = get(kImg(sl)), sig = 'img|' + ch + '|' + src.length + '|' + get(kFace(sl)) + '|' + get(kOff(sl));
       if (shown !== sig) {
         host.innerHTML = '<div class="iw"><img alt="" draggable="false"></div>'; shown = sig; host.classList.add('imgmode');
         const iw = host.querySelector('.iw'), im = iw.querySelector('img');
         im.onload = () => {
+          try {                                                       // 見える部分の上端を調べる(透明な余白の分だけ、時計が遠くならないように)
+            const cv = document.createElement('canvas'), W = 64, H = 64; cv.width = W; cv.height = H; const g = cv.getContext('2d', { willReadFrequently: true });
+            g.drawImage(im, 0, 0, W, H); const d = g.getImageData(0, 0, W, H).data; let top = 0;
+            find: for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3] > 24) { top = y / H; break find; }
+            im.dataset.top = String(top);
+          } catch (e) {}
           const ar = im.naturalWidth / im.naturalHeight, box = 160 / 180;
           iw.style.width = (ar >= box ? 100 : ar / box * 100) + '%'; iw.style.height = (ar >= box ? box / ar * 100 : 100) + '%';
-          let f = null; try { f = JSON.parse(get('hb-face') || 'null'); } catch (x) {}
-          if (f && get('hb-blink-off') !== '1') {
+          let f = null; try { f = JSON.parse(get(kFace(sl)) || 'null'); } catch (x) {}
+          if (f) {
             const mk = (b, cls) => {                                      // 元の絵の一部を切り出して、上に重ねる
               const box = document.createElement('div'); box.className = cls;
               box.style.cssText = `left:${(b.cx - b.w / 2) * 100}%;top:${(b.cy - b.h / 2) * 100}%;width:${b.w * 100}%;height:${b.h * 100}%`;
@@ -96,7 +106,7 @@
             (f.eyes || []).forEach(e => mk(e, 'lid'));
           }
         };
-        im.src = src;
+        im.src = src; im.addEventListener('load', () => { if (window.placeBubble) placeBubble(); });
       }
     } else {
       const key = CHARS[ch] ? ch : 'lion', sig = key;
@@ -108,9 +118,9 @@
     const ch = get('hb-char') || 'lion', cv = document.createElement('canvas'); cv.width = cv.height = 64;
     const x = cv.getContext('2d'), send = () => { try { L.setTray(cv.toDataURL('image/png')); } catch (e) {} };
     const im = new Image(); im.onerror = () => {};
-    if (ch === 'custom' && get('hb-img-normal')) {
+    if (isCustom(ch) && get(kImg(SLOTS[ch]))) {
       im.onload = () => { const k = Math.min(64 / im.width, 64 / im.height); x.drawImage(im, (64 - im.width * k) / 2, (64 - im.height * k) / 2, im.width * k, im.height * k); send(); };
-      im.src = get('hb-img-normal');
+      im.src = get(kImg(SLOTS[ch]));
     } else {
       const svg = (CHARS[ch] || CHARS.lion).svg;
       im.onload = () => { const k = Math.min(64 / 160, 64 / 180); x.drawImage(im, (64 - 160 * k) / 2, (64 - 180 * k) / 2, 160 * k, 180 * k); send(); };
@@ -123,36 +133,75 @@
   function buildChars() {
     const box = $('chars'); box.innerHTML = '';
     const cur = get('hb-char') || 'lion';
+    if (isCustom(cur)) editKey = cur;
     const mk = (key, label, inner) => {
       const b = document.createElement('button'); b.className = 'charBtn' + (cur === key ? ' on' : '');
       b.innerHTML = `<span class="thumb">${inner}</span><span>${label}</span>`;
-      b.onclick = () => { if (key === 'custom' && !get('hb-img-normal')) { $('customBox').style.display = 'block'; const f = document.createElement('input'); f.type = 'file'; f.accept = 'image/png,image/jpeg,image/gif,image/webp'; f.onchange = () => pick('normal', f.files[0]); f.click(); return; }
+      b.onclick = () => { if (isCustom(key)) editKey = key;
+        if (isCustom(key) && !get(kImg(SLOTS[key]))) { openPicker(key); return; }
+        if (isCustom(key) && cur === key) { openPicker(key); return; }                // 選んでいるマイキャラを、もう一度押すと、画像をかえる画面を出す
         set('hb-char', key); render(); buildChars(); };
+      if (isCustom(key) && get(kImg(SLOTS[key]))) { const x = document.createElement('span'); x.className = 'rm'; x.textContent = '×'; x.title = 'このキャラクターを外す'; x.onclick = e => { e.stopPropagation(); askRemove(key); }; b.appendChild(x); }
       box.appendChild(b);
     };
     ORDER.forEach(k => mk(k, CHARS[k].name, `<svg viewBox="0 0 160 180">${CHARS[k].svg}</svg>`));
-    const n = get('hb-img-normal');
-    mk('custom', 'じぶんの画像', n ? `<img src="${n}" alt="">` : '<b>＋</b>');
-    $('customBox').style.display = (cur === 'custom' || !n) ? 'block' : 'none';
+    CKEYS.forEach(k => { const n = get(kImg(SLOTS[k])); mk(k, CNAME[k], n ? `<img src="${n}" alt="">` : '<b>＋</b>'); });
+    $('customBox').style.display = (isCustom(cur) && get(kImg(SLOTS[cur]))) ? 'block' : 'none';
+    buildCustom();                                                   // 選んだ枠の、画像をかえる・消す・まばたきの欄に切りかえる
   }
-  function buildCustom() {
-    const box = $('sceneRows'); box.innerHTML = '';
-    const v = get('hb-img-normal'); if (!v) return;
-    const row = document.createElement('div'); row.className = 'row scn';
-    row.innerHTML = `<span class="pv">${`<img src="${v}" alt="">`}</span>
-      <label class="btn sm">画像をかえる<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden></label><button class="btn sm clr">消す</button>`;
-    row.querySelector('input').onchange = e => pick('normal', e.target.files[0]);
-    row.querySelector('.clr').onclick = () => { set('hb-img-normal', null); set('hb-face', null); set('hb-face-tried', null); set('hb-char', 'lion'); render(); buildCustom(); buildChars(); };
-    box.appendChild(row);
-    const eb = $('eyeBtns'); eb.innerHTML = '';
-    const has = !!get('hb-face'), off = get('hb-blink-off') === '1', tried = !!get('hb-face-tried');
-    if (has) {                                   // 見つかったときは、まばたきのオン・オフだけ
-      eb.innerHTML = `<label class="row" style="font-size:13px;margin-top:6px;cursor:pointer"><input type="checkbox" id="blinkOn" ${off ? '' : 'checked'}> 目を自動で見つけました。まばたきする</label>`;
-      $('blinkOn').onchange = () => { set('hb-blink-off', $('blinkOn').checked ? null : '1'); render(); };
-    } else if (tried) {                          // 見つからなかったときだけ、自分で教える方法を出す
-      eb.innerHTML = '<div class="row" style="margin-top:6px;gap:6px;flex-wrap:wrap"><span style="font-size:12px;color:var(--sub2)">目を自動では見つけられませんでした</span><button class="btn sm" id="eyeStart">👁 目の場所を教える</button></div>';
-      $('eyeStart').onclick = () => startEyePick('all');
-    }
+  /* ---------- 画像の入れかた:ファイルから選ぶ / コピーした画像を貼り付ける ---------- */
+  let pickKey = null;
+  const pkOpen = () => $('pickBg').classList.contains('on');
+  function closePicker() { $('pickBg').classList.remove('on'); pickKey = null; }
+  window.closePicker = closePicker;
+  function openPicker(key) {
+    pickKey = key; $('pkMsg').textContent = '「' + CNAME[key] + '」に登録する画像を、えらんでください';
+    $('pkNote').style.display = 'none'; $('pkNote').textContent = ''; $('pkNote').style.color = '';
+    $('pkZone').style.display = 'none'; $('pkPaste').style.display = ''; $('pkFile').style.display = '';
+    $('pickBg').classList.add('on');
+  }
+  const dataToFile = async url => {                                   // data:URL を、ファイルの形にもどす
+    const m = /^data:(image\/[a-z+.-]+);base64,(.*)$/i.exec(url); if (!m) return null;
+    const bin = atob(m[2]), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    return new File([a], 'paste.' + m[1].split('/')[1], { type: m[1] });
+  };
+  async function doPaste(file) {
+    const key = pickKey; if (!key) return;
+    try {
+      if (!file) { const u = await window.lion.clipboardImage(); if (u) file = await dataToFile(u); }
+    } catch (e) {}
+    if (!file) { $('pkNote').style.display = ''; $('pkNote').textContent = 'コピーした画像が見つかりませんでした。画像をコピーしてから、もう一度押してください。'; $('pkNote').style.color = '#b24a3e'; return; }
+    closePicker(); pick(key, file);
+  }
+  $('pkFile').onclick = () => {
+    const key = pickKey; if (!key) return; closePicker();
+    const f = document.createElement('input'); f.type = 'file'; f.accept = 'image/png,image/jpeg,image/gif,image/webp'; f.onchange = () => pick(key, f.files[0]); f.click();
+  };
+  $('pkPaste').onclick = () => { $('pkPaste').style.display = 'none'; $('pkFile').style.display = 'none'; $('pkZone').style.display = ''; $('pkNote').style.display = 'none'; $('pkZone').focus(); };   // 点線の枠を出して、貼り付けを待つ
+  $('pkZone').onclick = () => doPaste(null);
+  $('pkNo').onclick = closePicker;
+  $('pickBg').onclick = e => { if (e.target === $('pickBg')) closePicker(); };
+  document.addEventListener('keydown', e => {
+    if (!pkOpen()) return;
+    if (e.key === 'Escape') { e.stopPropagation(); closePicker(); }
+    else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); doPaste(null); }
+  }, true);
+  document.addEventListener('paste', e => {                         // ふつうの貼り付け(⌘V)で、画像が届いたとき
+    if (!pkOpen()) return;
+    const it = [...(e.clipboardData ? e.clipboardData.items : [])].find(x => x.kind === 'file' && /^image\//.test(x.type));
+    if (it) { e.preventDefault(); doPaste(it.getAsFile()); }
+  });
+  function removeSlot(key) {
+    const sl = SLOTS[key]; set(kImg(sl), null); set(kFace(sl), null); set(kTried(sl), null); set(kOff(sl), null);
+    if (get('hb-char') === key) set('hb-char', 'lion'); render(); buildChars();
+  }
+  function askRemove(key) {
+    const run = () => removeSlot(key);
+    if (window.askConfirm) askConfirm('「' + CNAME[key] + '」のキャラクターを、外しますか?', '登録した画像は、このアプリから消えます。あとで、別の画像を登録し直せます。', '外す', run); else run();
+  }
+  function buildCustom() {                                           // 選んでいるマイキャラの、ひとこと説明だけ
+    $('sceneRows').innerHTML = ''; $('eyeBtns').innerHTML = '';
+    const sl = SLOTS[editKey]; if (get(kImg(sl))) $('customHint').textContent = '選んでいるマイキャラを、もう一度押すと、画像をかえられます。';
   }
   // 目と口を、絵の中から自動で探す(AIは使わない。黒っぽい小さな点が左右そろって並んでいる場所を目とみなす)
   function ringColor(d, W, H, b) {                                   // 目・口のまわりの肌の色を、ちゅうおう値ではかる
@@ -192,23 +241,23 @@
     const mouth = null;                                              // 口は動かさない(目だけ)
     return { eyes, mouth };
   }
-  function autoFace(say) {
-    const src = get('hb-img-normal'); if (!src) return;
-    set('hb-face-tried', String(src.length));
+  function autoFace(say, key = editKey) {
+    const sl = SLOTS[key], src = get(kImg(sl)); if (!src) return;
+    set(kTried(sl), String(src.length));
     const im = new Image(); im.onload = () => {
       let f = null; try { f = detectFace(im); } catch (e) {}
       $('customHint').style.color = '';
-      if (f) { set('hb-face', JSON.stringify(f)); $('customHint').textContent = '✅ 目を見つけました。まばたきします'; }
-      else { set('hb-face', null); $('customHint').textContent = say ? '自動では見つかりませんでした。「目の場所を自分で教える」で指定してください' : '目を自動では見つけられませんでした。「目の場所を自分で教える」で指定できます'; if (say) $('customHint').style.color = '#b24a3e'; }
+      if (f) { set(kFace(sl), JSON.stringify(f)); }
+      else { set(kFace(sl), null); }                                  // 見つからなかったときは、まばたきなしで、そのまま使う(何も出さない)
       render(); buildCustom();
     };
     im.src = src;
   }
   // 目の場所を2回タップしてもらい、そこにまぶたを重ねる(顔の自動認識はしない)
   function startEyePick(mode) {
-    const src = get('hb-img-normal'); if (!src) return;
+    const sl = SLOTS[editKey], src = get(kImg(sl)); if (!src) return;
     const img = $('eyeImg'), stage = $('eyeStage'); let pts = [], phase = mode === 'mouth' ? 'mouth' : 'eyes';
-    let old = null; try { old = JSON.parse(get('hb-face') || 'null'); } catch (e) {}
+    let old = null; try { old = JSON.parse(get(kFace(sl)) || 'null'); } catch (e) {}
     if (mode === 'mouth' && !(old && old.eyes)) return;
     const msg = () => { $('eyeMsg').textContent = pts.length ? '次に、右の目をタップ' : 'まず、左の目をタップ'; };
     const reset = () => { pts = []; phase = mode === 'mouth' ? 'mouth' : 'eyes'; stage.querySelectorAll('i').forEach(x => x.remove()); msg(); };
@@ -225,7 +274,7 @@
       let mouth = mode === 'mouth' ? null : null;
       if (mouthPt) { const o = { cx: mouthPt[0], cy: mouthPt[1], w: dist * .5 / W, h: dist * .28 / H }; o.c = ringColor(dd, W, H, o) || '#f7c35f'; mouth = o; }
       else if (mode === 'mouth') mouth = old.mouth || null;
-      set('hb-face', JSON.stringify({ eyes, mouth }));
+      set(kFace(sl), JSON.stringify({ eyes, mouth }));
       document.body.classList.remove('eyeing'); $('customHint').style.color = ''; $('customHint').textContent = '✅ 登録しました' + (mouth ? '(つかまれたときに口があきます)' : '');
       render(); buildCustom();
     };
@@ -263,14 +312,15 @@
     if (x1 < 0) return c; const o = document.createElement('canvas'); o.width = x1 - x0 + 1; o.height = y1 - y0 + 1;
     o.getContext('2d').drawImage(c, x0, y0, o.width, o.height, 0, 0, o.width, o.height); return o;
   }
-  function pick(sc, file) {
+  function pick(key, file) {
+    const sl = SLOTS[key];
     if (!file) return;
     const fail = m => { $('customHint').textContent = m; $('customHint').style.color = '#b24a3e'; };
     const done = url => {
-      if (!set('hb-img-' + sc, url)) return fail('画像が大きすぎて保存できませんでした。小さめの画像を選んでください');
-      if (sc === 'normal') { set('hb-char', 'custom'); set('hb-face', null); set('hb-face-tried', null); }
+      if (!set(kImg(sl), url)) return fail('画像が大きすぎて保存できませんでした。小さめの画像を選んでください');
+      editKey = key; set('hb-char', key); set(kFace(sl), null); set(kTried(sl), null); set(kOff(sl), null);
       $('customHint').style.color = ''; $('customHint').textContent = '✅ 登録しました';
-      render(); buildCustom(); buildChars(); if (sc === 'normal') autoFace(false);
+      render(); buildCustom(); buildChars(); autoFace(false, key);
     };
     const fr = new FileReader();
     fr.onerror = () => fail('画像を読み込めませんでした');
@@ -307,15 +357,26 @@
   function buildColors() {
     const box = $('swatches'); box.innerHTML = '';
     PRESETS.forEach(([n, h, s]) => { const b = document.createElement('button'); b.className = 'sw'; b.title = n;
-      b.style.background = `hsl(${h},${s}%,58%)`; b.onclick = () => saveTheme(h, s); box.appendChild(b); });
+      b.style.background = `hsl(${h},${s}%,58%)`; b.onclick = () => { saveTheme(h, s); buildColors(); }; box.appendChild(b); });
+    // いちばん右の「＋」:押すとパレットが出て、好きな色を自分で決められる
+    let cur = null; try { cur = JSON.parse(get('hb-color') || 'null'); } catch (e) {}
+    const isPreset = !cur || PRESETS.some(([, h, s]) => h === cur.h && s === cur.s);
+    const w = document.createElement('label'); w.className = 'sw plus'; w.title = '好きな色をえらぶ';
+    w.style.background = isPreset ? '#fff' : `hsl(${cur.h},${cur.s}%,58%)`; w.style.color = isPreset ? 'var(--ac2)' : '#fff';
+    w.innerHTML = '＋<input type="color" aria-label="好きな色をえらぶ">';
+    const pick = w.querySelector('input'); pick.value = isPreset ? '#f39a3d' : hs2hex(cur.h, cur.s);
+    pick.oninput = e => { const [h, s] = hex2hs(e.target.value); applyTheme(h, Math.max(s, 8)); };      // えらんでいる途中も、すぐ見た目に出す
+    pick.onchange = e => { const [h, s] = hex2hs(e.target.value); saveTheme(h, Math.max(s, 8)); buildColors(); };
+    box.appendChild(w);
   }
-  let pending = null;
-  $('colorPick').oninput = e => { const [h, s] = hex2hs(e.target.value); pending = [h, Math.max(s, 8)]; applyTheme(pending[0], pending[1]); };
-  $('colorSave').onclick = () => { const v = pending || hex2hs($('colorPick').value); saveTheme(v[0], Math.max(v[1], 8)); pending = null; $('colorSave').textContent = '✅ 登録しました'; setTimeout(() => $('colorSave').textContent = '好きな色で登録', 1500); };
+  function hs2hex(h, s) {                                           // 色相・彩度(明るさ58%)から、#rrggbb にもどす
+    const S = s / 100, L = .58, k = n => (n + h / 30) % 12, a = S * Math.min(L, 1 - L), f = n => L - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return '#' + [f(0), f(8), f(4)].map(x => Math.round(x * 255).toString(16).padStart(2, '0')).join('');
+  }
 
   let t = null; try { t = JSON.parse(get('hb-color') || 'null'); } catch (e) {}
   applyTheme(t ? t.h : 30, t ? t.s : 89);
   buildChars(); buildCustom(); buildColors(); render(); pushTray();
   // 前に登録した画像でまだ目を探していないものは、起動時に自動で探す
-  if (get('hb-img-normal') && !get('hb-face') && get('hb-face-tried') !== String(get('hb-img-normal').length)) autoFace(false);
+  CKEYS.forEach(k => { const sl = SLOTS[k], im = get(kImg(sl)); if (im && !get(kFace(sl)) && get(kTried(sl)) !== String(im.length)) autoFace(false, k); });
 })();

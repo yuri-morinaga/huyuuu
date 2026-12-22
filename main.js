@@ -1,22 +1,19 @@
 process.on('uncaughtException', e => { try { console.error(e); } catch (x) {} });   // 小さな失敗でエラーの画面を出さない
 const { holidayName } = require('./holidays');
-const { app, BrowserWindow, ipcMain, screen, Tray, Menu, nativeImage, powerMonitor, shell, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, Tray, Menu, nativeImage, powerMonitor, shell, safeStorage, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
-const { fetchToday } = require('./calendar');
+const { fetchEvents } = require('./calendar');
 
 /* =========================================================
    Huyuuu
    ・ふだんはメニューバーにだけいる(画面には出ない)
-   ・出勤/退勤 … launchd が決まった時刻にアプリを起こす(アプリを閉じていても届く)
-   ・リマインド/会議前 … アプリの中で目覚ましを予約
+   ・出勤/退勤・リマインド・会議前 … アプリの中で目覚ましを予約(✕ で終了したら、すべて止まる)
    ========================================================= */
 
-const remindArg = argv => (argv.find(a => a.startsWith('--remind=')) || '').split('=')[1] || null;
-const launchKind = remindArg(process.argv);
-if (!app.requestSingleInstanceLock({ remind: launchKind })) app.quit();
+if (!app.requestSingleInstanceLock()) app.quit();
 
 let win, tray;
 let lionShown = true;           // 開いている間はずっと画面にいる
@@ -26,7 +23,7 @@ let mode = 'small';
 // ライオンの大きさ(scale)に合わせた窓の大きさ
 function sizeOf(m) {
   const k = settings.scale, lionH = 240 * k, lionW = 200 * k;
-  if (m === 'small') return { w: Math.round(Math.max(lionW + 24, 120)), h: Math.round(lionH) };
+  if (m === 'small') return { w: Math.round(Math.max(lionW + 24, 120)), h: Math.round(lionH + Math.max(0, 50 - 45 * k)) };   // 小さいときは、時計の吹き出しの分だけ、上を広げる(index.html の --hr と同じ式)
   if (m === 'remind') return { w: 320, h: Math.round(170 + lionH) };
   return { w: settings.panel.w, h: settings.panel.h };
 }
@@ -36,11 +33,12 @@ function applySize() {
   win.setBounds({ x: right - s.w, y: bottom - s.h, width: s.w, height: s.h });
 }
 
+const DETAIL_OK = /^https:\/\/calendar\.google\.com\//;   // 予定の詳細として開いてよいのは、Googleカレンダーだけ
 /* ---------- 設定 ---------- */
 const FILE = () => path.join(app.getPath('userData'), 'settings.json');
 let settings = { in: '09:50', out: '18:50', done: {}, reminders: [], icsUrl: '', lead: 1, clockBubble: false, scale: 0.8,
   sounds: { timer: 'chime', remind: 'chime', meet: 'major' }, mute: false, volume: 70, panel: { w: 360, h: 690 }, kintai: { in: true, out: true },
-  leads: [5], leadCustom: [], skipHoliday: true, autoLaunch: false, pausedUntil: 0, welcomed: false, pos: null };
+  leads: [5], skipHoliday: true, autoLaunch: false, welcomed: false, pos: null, calm: false, repeatSound: true, onTop: false, hidden: [], known: null };
 // カレンダーの非公開URLは、Macのキーチェーンの鍵で暗号化して保存する
 const canEncrypt = () => { try { return safeStorage.isEncryptionAvailable(); } catch (e) { return false; } };
 function load() {
@@ -57,6 +55,7 @@ function load() {
     raw.kintai = { ...settings.kintai, ...(raw.kintai || {}) };
     if (!raw.leads && Number.isFinite(raw.lead)) raw.leads = [raw.lead];
     if (raw.welcomed === undefined && (raw.icsUrl || raw.reminders?.length || raw.panel)) raw.welcomed = true;   // 前の版から使っている人には案内を出さない
+    if (![0.5, 0.8, 1].includes(raw.scale)) raw.scale = raw.scale < 0.65 ? 0.5 : raw.scale > 0.9 ? 1 : 0.8;   // 大きさは3段階だけ。前の版の「中」などは、近いほうに寄せる
     settings = { ...settings, ...raw };
   } catch (e) {}
 }
@@ -76,54 +75,38 @@ const send = (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send
 function pushState() {
   send('state', {
     in: settings.in, out: settings.out, reminders: settings.reminders, icsUrl: settings.icsUrl,
-    leads: settings.leads, leadCustom: settings.leadCustom, skipHoliday: settings.skipHoliday, autoLaunch: settings.autoLaunch, pausedUntil: settings.pausedUntil, welcomed: settings.welcomed, clockBubble: settings.clockBubble, scale: settings.scale, sounds: settings.sounds, mute: settings.mute, volume: settings.volume, kintai: settings.kintai, meetings, calStatus
+    leads: settings.leads, skipHoliday: settings.skipHoliday, autoLaunch: settings.autoLaunch, welcomed: settings.welcomed, clockBubble: settings.clockBubble, scale: settings.scale, sounds: settings.sounds, mute: settings.mute, volume: settings.volume, kintai: settings.kintai, meetings, calStatus, calm: settings.calm, repeatSound: settings.repeatSound, onTop: settings.onTop, hidden: settings.hidden
   });
 }
 
-/* ---------- 出勤・退勤:launchd に預ける ---------- */
+/* ---------- 出勤・退勤:アプリの中で予約(終了したら止まる) ---------- */
 const AGENTS = path.join(os.homedir(), 'Library', 'LaunchAgents');
-const label = kind => `com.huyuuu.${kind}`;
-const plistPath = kind => path.join(AGENTS, label(kind) + '.plist');
 const run = (cmd, args) => new Promise(r => execFile(cmd, args, () => r()));
-function plist(kind) {
-  const [h, m] = settings[kind].split(':').map(Number);
-  const days = [1, 2, 3, 4, 5].map(d =>
-    `    <dict><key>Weekday</key><integer>${d}</integer><key>Hour</key><integer>${h}</integer><key>Minute</key><integer>${m}</integer></dict>`).join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>${label(kind)}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${process.execPath.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</string>
-    <string>--remind=${kind}</string>
-  </array>
-  <key>StartCalendarInterval</key>
-  <array>
-${days}
-  </array>
-</dict>
-</plist>
-`;
-}
-async function installAgents() {
+// 以前の版は、Macの launchd に時刻起動を預けていた。終了しても勝手に起動しないよう、残っていたら外す
+async function removeOldAgents() {
   if (process.platform !== 'darwin' || !app.isPackaged) return;
-  fs.mkdirSync(AGENTS, { recursive: true });
   const uid = process.getuid();
-  // 旧名(LionBuddy)の予約が残っていたら外す
-  for (const k of ['in', 'out']) {
-    await run('/bin/launchctl', ['bootout', `gui/${uid}/com.lionbuddy.${k}`]);
-    try { fs.unlinkSync(path.join(AGENTS, `com.lionbuddy.${k}.plist`)); } catch (e) {}
+  for (const lb of ['com.huyuuu.in', 'com.huyuuu.out', 'com.lionbuddy.in', 'com.lionbuddy.out']) {
+    await run('/bin/launchctl', ['bootout', `gui/${uid}/${lb}`]);
+    try { fs.unlinkSync(path.join(AGENTS, lb + '.plist')); } catch (e) {}
   }
+}
+const KINTAI_DAYS = [1, 2, 3, 4, 5];                                        // 月〜金
+function nextKintai(kind, from = new Date()) {                              // 次の出勤/退勤の時刻(平日だけ)
+  const [h, m] = settings[kind].split(':').map(Number);
+  for (let i = 0; i < 8; i++) {
+    const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + i, h, m, 0, 0);
+    if (d > from && KINTAI_DAYS.includes(d.getDay())) return d;
+  }
+  return null;
+}
+function scheduleKintai() {
+  clearTimers('kin:');
   for (const kind of ['in', 'out']) {
-    await run('/bin/launchctl', ['bootout', `gui/${uid}/${label(kind)}`]);   // いったん外す
-    if (settings.kintai[kind]) {                                               // 使う設定なら入れ直す
-      fs.writeFileSync(plistPath(kind), plist(kind));
-      await run('/bin/launchctl', ['bootstrap', `gui/${uid}`, plistPath(kind)]);
-    } else {
-      try { fs.unlinkSync(plistPath(kind)); } catch (e) {}
-    }
+    if (!settings.kintai[kind]) continue;
+    const t = nextKintai(kind);
+    if (!t) continue;
+    timers.set('kin:' + kind, setTimeout(() => { remindKintai(kind); scheduleKintai(); }, Math.min(t - Date.now(), 2 ** 31 - 1)));
   }
 }
 const KINTAI = {
@@ -141,14 +124,29 @@ function remindKintai(kind) {
 
 /* ---------- 自由リマインド:アプリ内で予約 ---------- */
 const timers = new Map();
+const REPS = ['none', 'daily', 'wk', 'week', 'month', 'year'];
+const repOf = r => REPS.includes(r.rep) ? r.rep : (r.daily ? 'daily' : 'none');
+const dim = (y, m) => new Date(y, m + 1, 0).getDate();                     // その月の日数
+const ymd = d => d.toLocaleDateString('sv-SE');
+function matchDay(r, day) {                                                // この日は、そのリマインドの日か
+  const rep = repOf(r), anchor = r.date ? new Date(r.date + 'T00:00:00') : null;
+  if (rep === 'daily') return true;
+  if (rep === 'wk') return day.getDay() >= 1 && day.getDay() <= 5;
+  if (rep === 'week') return Array.isArray(r.wd) && r.wd.includes(day.getDay());
+  if (!anchor) return false;
+  if (rep === 'month') return day.getDate() === Math.min(anchor.getDate(), dim(day.getFullYear(), day.getMonth()));   // 31日がない月は、その月の最後の日
+  if (rep === 'year') return day.getMonth() === anchor.getMonth() && day.getDate() === Math.min(anchor.getDate(), dim(day.getFullYear(), day.getMonth()));
+  return ymd(day) === r.date;
+}
 function nextOf(r, now = new Date()) {
-  if (r.daily) {
-    const t = at(r.time, now);
-    if (t <= now) t.setDate(t.getDate() + 1);
-    return t;
+  for (let i = 0; i < 400; i++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
+    if (!matchDay(r, day)) continue;
+    const t = at(r.time, day);
+    if (t > now) return t;
+    if (repOf(r) === 'none') return null;
   }
-  const t = at(r.time, new Date(r.date + 'T00:00:00'));
-  return t > now ? t : null;
+  return null;
 }
 function clearTimers(prefix) {
   for (const [k, t] of timers) if (k.startsWith(prefix)) { clearTimeout(t); timers.delete(k); }
@@ -170,22 +168,51 @@ function fireReminder(id) {
   } else {
     show({ kind: 'rem', title: '🔔 ' + r.time + ' のリマインド', text: r.text, ok: 'OK' });
   }
-  if (!r.daily) { settings.reminders = settings.reminders.filter(x => x.id !== id); save(); pushState(); }
+  if (repOf(r) === 'none') { settings.reminders = settings.reminders.filter(x => x.id !== id); save(); pushState(); }   // くり返さないものは、鳴ったら消す
   scheduleReminders();
 }
 
 /* ---------- 会議:カレンダーを読んで、始まる少し前に知らせる ---------- */
-let meetings = [], calStatus = '';
+let meetings = [], calStatus = '', lastAll = [];
+const hiddenSet = () => new Set((settings.hidden || []).map(h => h.uid));
+const visible = list => { const h = hiddenSet(); return list.filter(e => !h.has(e.uid)); };      // 「出さない」にした繰り返し予定を除く
 const firedMeet = new Set();
+const isToday = iso => { const d = new Date(iso), n = new Date(); return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate(); };
 async function refreshCalendar() {
   if (!settings.icsUrl) { meetings = []; calStatus = ''; pushState(); clearTimers('meet:'); return; }
   try {
-    meetings = await fetchToday(settings.icsUrl);
+    const all = await fetchEvents(settings.icsUrl);
+    lastAll = all;
+    meetings = visible(all).filter(e => isToday(e.start));
     calStatus = `今日の予定 ${meetings.length}件 読み込み済み(${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })})`;
+    detectAdded(all);
   } catch (e) {
     calStatus = '読み込みエラー:' + e.message;
   }
   scheduleMeetings(); pushState();
+}
+// 新しい予定を見つけたら知らせる(予定のIDで見分ける。初めて読んだときは、静かに覚えるだけ)
+function detectAdded(all) {
+  const now = Date.now(), uids = new Set(all.map(e => e.uid).filter(Boolean));
+  if (!Array.isArray(settings.known)) { settings.known = [...uids]; save(); return; }
+  if (current) return;                                              // ほかのお知らせが出ている間は、次の読み込みまで待つ
+  const known = new Set(settings.known), seen = new Set(), added = [];
+  for (const e of all) {
+    if (!e.uid || known.has(e.uid) || seen.has(e.uid)) continue;
+    seen.add(e.uid);
+    const fresh = !e.created || now - new Date(e.created).getTime() < 3 * 864e5;   // 昔からある予定が、先の日付から見えてきただけのときは、知らせない
+    if (fresh && new Date(e.end || e.start).getTime() > now) added.push(e);
+  }
+  for (const u of uids) known.add(u);
+  const list = [...known].slice(-2000);
+  if (list.length !== settings.known.length || added.length) { settings.known = list; save(); }
+  if (added.length) fireAdded(added);
+}
+function fireAdded(list) {
+  const f = iso => { const d = new Date(iso); return `${d.getMonth() + 1}/${d.getDate()}(${'日月火水木金土'[d.getDay()]}) ` + d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }); };
+  const lines = list.slice(0, 3).map(e => `${f(e.start)} ${e.title}`);
+  if (list.length > 3) lines.push(`ほか ${list.length - 3}件`);
+  show({ kind: 'added', title: '🆕 予定が追加されました', text: lines.join('\n'), detail: list[0].detail, ok: '確認する' });
 }
 function scheduleMeetings() {
   clearTimers('meet:');
@@ -208,29 +235,38 @@ function fireMeeting(m, lead) {
   firedMeet.add(key);
   const hm = new Date(m.start).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
   show({
-    kind: 'meet', title: '📅 まもなく会議です', text: `${hm} ${m.title}`, link: m.link,
-    ok: m.link ? 'Meetに入る 🎥' : 'OK'
+    kind: 'meet', title: '📅 まもなく会議です', text: `${hm} ${m.title}`, link: m.link, detail: m.detail,
+    ok: m.link ? 'Meetに入る 🎥' : 'カレンダーを開く 📅'
   });
 }
 
 /* ---------- 表示 ---------- */
-let pauseTimer = null;
-const heldKintai = new Set();
-function paused() { return settings.pausedUntil > Date.now(); }
+const waiting = [];     // 出ているお知らせがあるとき、あとから来たものは、ここで順番を待つ
 function show(payload) {
-  if (paused() && !payload.test) {                                   // 止めている間は出さない(出勤・退勤は再開したときに出す)
-    if (payload.kind === 'in' || payload.kind === 'out') heldKintai.add(payload.kind);
+  if (current) {        // 同時に来たときは、1つずつ順番に出す(先のものを消さない)
+    const same = x => x.kind === payload.kind && x.title === payload.title && x.text === payload.text;
+    if (!same(current) && !waiting.some(same)) waiting.push(payload);
     return;
   }
   current = payload;
+  applyLevel();         // お知らせの間だけ、いちばん手前に出す
   win.showInactive();   // 今開いている画面から集中を奪わない
   send('remind', payload);
 }
-function dismiss() { current = null; }
-function schedulePause() {
-  clearTimeout(pauseTimer);
-  if (!paused()) return;
-  pauseTimer = setTimeout(() => { settings.pausedUntil = 0; save(); pushState(); for (const k of heldKintai) remindKintai(k); heldKintai.clear(); }, settings.pausedUntil - Date.now() + 500);
+function dismiss() {
+  current = null; applyLevel();
+  if (waiting.length) setTimeout(() => { if (!current && waiting.length) show(waiting.shift()); }, 700);   // 閉じたら、待っていた次のお知らせを出す
+}
+// ふだんは、ほかのアプリと同じ重なりかた(ほかのアプリを押すと、後ろに下がる)。お知らせの間と、「いつも手前に」がオンのときだけ、いちばん手前
+let raiseUntil = 0, raiseTimer = null;
+function applyLevel() {
+  if (!win || win.isDestroyed()) return;
+  const front = settings.onTop || !!current || Date.now() < raiseUntil;
+  if (front) win.setAlwaysOnTop(true, 'floating'); else win.setAlwaysOnTop(false);
+}
+function raiseFor(ms) {
+  raiseUntil = Date.now() + ms; applyLevel(); if (win && !win.isDestroyed()) win.showInactive();
+  clearTimeout(raiseTimer); raiseTimer = setTimeout(applyLevel, ms + 100);
 }
 // 「OK」などを押したあと、それまで使っていたアプリに操作を戻す
 function restoreFocus() {
@@ -248,11 +284,11 @@ function createWindow(startShown) {
     x: workArea.x + workArea.width - s.w - 40,
     y: workArea.y + workArea.height - s.h - 40,
     frame: false, transparent: true, resizable: false,
-    alwaysOnTop: true, hasShadow: false, skipTaskbar: true,
+    alwaysOnTop: !!settings.onTop, hasShadow: false, skipTaskbar: true,
     acceptFirstMouse: true, focusable: true, show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
-  win.setAlwaysOnTop(true, 'floating');
+  applyLevel();
   if (settings.pos) {                                              // 前回の場所を思い出す
     const { right, bottom } = settings.pos;
     const ok = screen.getAllDisplays().some(d => right > d.workArea.x + 60 && right <= d.workArea.x + d.workArea.width + 2 && bottom > d.workArea.y + 60 && bottom <= d.workArea.y + d.workArea.height + 2);
@@ -263,11 +299,9 @@ function createWindow(startShown) {
   win.webContents.on('will-navigate', e => e.preventDefault());            // 別のページへ移動させない
   win.loadFile('index.html');
   win.webContents.on('did-finish-load', () => {
-    if (launchKind && isOff()) { app.quit(); return; }              // 祝日の自動起動は何も出さずに終わる
     pushState();
     if (startShown) setLion(true);
     if (!settings.welcomed) send('open-panel');
-    if (launchKind) remindKintai(launchKind);
     refreshCalendar();
   });
 }
@@ -294,8 +328,30 @@ ipcMain.on('size', (_e, m) => { mode = SIZES[m] ? m : 'small'; applySize(); });
 ipcMain.on('ok', () => {
   const p = current; if (!p) return;
   if ((p.kind === 'in' || p.kind === 'out') && !p.test) { settings.done[p.kind] = today(); save(); }
-  if (p.kind === 'meet' && p.link && /^https:\/\/meet\.google\.com\/[a-z-]+$/i.test(p.link)) shell.openExternal(p.link);
-  if (p.kind === 'meet') dismiss(); else setTimeout(() => { dismiss(); restoreFocus(); }, 1400);   // 喜ぶのを見せてから戻る
+  if (p.kind === 'meet') {
+    if (p.link && /^https:\/\/meet\.google\.com\/[a-z-]+$/i.test(p.link)) shell.openExternal(p.link);      // Meetのリンクがあるときだけ、会議に入る
+    else if (DETAIL_OK.test(p.detail || '')) shell.openExternal(p.detail);                                    // それ以外(Teamsなど)は、Googleカレンダーの予定の詳細を開く
+  }
+  if (p.kind === 'added' && DETAIL_OK.test(p.detail || '')) shell.openExternal(p.detail);
+  if (p.kind === 'meet' || p.kind === 'added') dismiss(); else setTimeout(() => { dismiss(); restoreFocus(); }, 1400);   // 喜ぶのを見せてから戻る
+});
+// 予定を「出さない」にする(同じ繰り返しの予定は、まとめて出なくなる)/ 元に戻す
+function refilter() { meetings = visible(lastAll).filter(e => isToday(e.start)); scheduleMeetings(); pushState(); }
+ipcMain.on('hide-event', (_e, p) => {
+  if (!p || typeof p.uid !== 'string' || !p.uid || p.uid.length > 300) return;
+  const title = String(p.title || '').slice(0, 120);
+  if (!(settings.hidden || []).some(h => h.uid === p.uid)) settings.hidden = [...(settings.hidden || []), { uid: p.uid, title }].slice(-200);
+  save(); refilter();
+});
+ipcMain.on('unhide-event', (_e, uid) => {
+  if (typeof uid !== 'string') return;
+  settings.hidden = (settings.hidden || []).filter(h => h.uid !== uid); save(); refilter();
+});
+ipcMain.on('open-detail', () => {
+  const p = current;
+  if (!p || !DETAIL_OK.test(p.detail || '')) return;
+  shell.openExternal(p.detail);
+  dismiss();
 });
 ipcMain.on('snooze', () => {
   const p = current; if (!p) return;
@@ -314,15 +370,19 @@ ipcMain.on('close-remind', () => { dismiss(); restoreFocus(); });
 ipcMain.on('set-times', (_e, t) => {
   if (/^\d\d:\d\d$/.test(t.in)) settings.in = t.in;
   if (/^\d\d:\d\d$/.test(t.out)) settings.out = t.out;
-  save(); installAgents(); pushState();
+  save(); scheduleKintai(); pushState();
 });
 ipcMain.on('add-reminder', (_e, r) => {
-  if (!/^\d\d:\d\d$/.test(r.time) || !r.text) return;
-  const item = { id: Date.now(), time: r.time, text: String(r.text).slice(0, 80), daily: !!r.daily, date: null };
-  if (!item.daily) {
-    const t = at(item.time); if (t <= new Date()) t.setDate(t.getDate() + 1);   // 過ぎた時刻なら明日
-    item.date = t.toLocaleDateString('sv-SE');
+  if (!r || !/^\d\d:\d\d$/.test(r.time) || !r.text) return;
+  const rep = REPS.includes(r.rep) ? r.rep : (r.daily ? 'daily' : 'none');
+  const item = { id: Date.now(), time: r.time, text: String(r.text).slice(0, 80), rep, daily: rep === 'daily', date: null, wd: [] };
+  if (/^\d{4}-\d\d-\d\d$/.test(r.date || '')) item.date = r.date;
+  if (rep === 'week') { item.wd = [...new Set((Array.isArray(r.wd) ? r.wd : []).map(Number).filter(n => n >= 0 && n <= 6))]; if (!item.wd.length) return; }
+  if (rep === 'none') {
+    if (!item.date) { const t = at(item.time); if (t <= new Date()) t.setDate(t.getDate() + 1); item.date = ymd(t); }   // 日付がないときは、今日(過ぎていれば明日)
+    else if (at(item.time, new Date(item.date + 'T00:00:00')) <= new Date()) return;                                    // 過ぎた日時は、受け付けない
   }
+  if (['month', 'year'].includes(rep) && !item.date) item.date = today();
   settings.reminders.push(item);
   settings.reminders.sort((a, b) => a.time.localeCompare(b.time));
   save(); scheduleReminders(); pushState();
@@ -337,31 +397,25 @@ ipcMain.on('set-ics', (_e, url) => {
   settings.icsUrl = url; save(); refreshCalendar();
 });
 ipcMain.on('set-pref', (_e, p) => {
-  const mins = a => Array.isArray(a) ? [...new Set(a.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 180))].sort((x, y) => x - y).slice(0, 6) : null;
-  if (mins(p.leads)) settings.leads = mins(p.leads).slice(0, 3);
-  if (mins(p.leadCustom)) settings.leadCustom = mins(p.leadCustom);
+  const mins = a => Array.isArray(a) ? [...new Set(a.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 180))].sort((x, y) => x - y).slice(0, 20) : null;
+  if (mins(p.leads)) settings.leads = mins(p.leads);                // 何個でも(上限は、まちがい防止の20個)
   if (typeof p.skipHoliday === 'boolean') settings.skipHoliday = p.skipHoliday;
   if (typeof p.welcomed === 'boolean') settings.welcomed = p.welcomed;
-  if (typeof p.autoLaunch === 'boolean') { settings.autoLaunch = p.autoLaunch; if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: p.autoLaunch }); }
   if (typeof p.clockBubble === 'boolean') settings.clockBubble = p.clockBubble;
-  if ([0.5, 0.65, 0.8, 1].includes(p.scale)) { settings.scale = p.scale; applySize(); }
+  if (typeof p.calm === 'boolean') settings.calm = p.calm;
+  if (typeof p.repeatSound === 'boolean') settings.repeatSound = p.repeatSound;
+  if (typeof p.onTop === 'boolean') { settings.onTop = p.onTop; applyLevel(); }
+  if ([0.5, 0.8, 1].includes(p.scale)) { settings.scale = p.scale; applySize(); }
   if (typeof p.mute === 'boolean') settings.mute = p.mute;
   if (Number.isFinite(p.volume)) settings.volume = Math.max(0, Math.min(100, Math.round(p.volume)));
   if (p.kintai) {
     for (const k of ['in', 'out']) if (typeof p.kintai[k] === 'boolean') settings.kintai[k] = p.kintai[k];
-    installAgents();
+    scheduleKintai();
   }
   if (p.sounds && typeof p.sounds === 'object') {
     for (const k of ['timer', 'remind', 'meet']) if (typeof p.sounds[k] === 'string' && SOUND_OK.test(p.sounds[k])) settings.sounds[k] = p.sounds[k];
   }
   save(); scheduleMeetings(); pushState();
-});
-ipcMain.on('pause', (_e, min) => {
-  min = Number(min); if (!Number.isFinite(min)) return;
-  settings.pausedUntil = min > 0 ? Date.now() + Math.min(min, 480) * 60e3 : 0;
-  heldKintai.clear(); if (min > 0) dismiss();
-  save(); schedulePause(); pushState();
-  if (!min) for (const k of ['in', 'out']) { /* 再開しても過去の分はもう一度出さない */ }
 });
 ipcMain.on('refresh-cal', () => refreshCalendar());
 ipcMain.on('open-url', (_e, url) => {
@@ -382,22 +436,39 @@ ipcMain.on('play-mac', (_e, name) => {
 });
 ipcMain.on('test', (_e, kind) => {
   if (kind === 'in' || kind === 'out') { const k = KINTAI[kind]; show({ kind, title: k.title, text: k.lines[0], ok: '打刻した ✅', test: true }); }
-  if (kind === 'meet') show({ kind: 'meet', title: '📅 まもなく会議です', text: 'テスト会議', link: null, ok: 'OK', test: true });
+  if (kind === 'meet') show({ kind: 'meet', title: '📅 まもなく会議です', text: 'テスト会議', link: null, detail: 'https://calendar.google.com/', ok: 'カレンダーを開く 📅', test: true });
+  if (kind === 'added') show({ kind: 'added', title: '🆕 予定が追加されました', text: '12/17(水) 10:00 テストの予定', detail: 'https://calendar.google.com/', ok: '確認する', test: true });
 });
+// コピーした画像を、マイキャラに貼り付ける(ボタンを押したときだけ、クリップボードを読む)
+const IMG_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+ipcMain.handle('clipboard-image', () => {
+  try {                                                             // Finderで、画像のファイルをコピーしたとき
+    const u = clipboard.read('public.file-url');
+    if (u && u.startsWith('file://')) {
+      const f = require('url').fileURLToPath(u), mime = IMG_EXT[path.extname(f).toLowerCase()];
+      if (mime && fs.statSync(f).size < 15e6) return 'data:' + mime + ';base64,' + fs.readFileSync(f).toString('base64');
+    }
+  } catch (e) {}
+  try {                                                             // 画像そのものをコピーしたとき(スクリーンショット、ブラウザの「画像をコピー」など)
+    const img = clipboard.readImage();
+    if (img && !img.isEmpty()) return img.toDataURL();
+  } catch (e) {}
+  return null;
+});
+ipcMain.on('notify', (_e, p) => {                                 // タイマーが終わったとき、パネルを閉じていたら、お知らせを出す
+  if (!p || typeof p.title !== 'string' || typeof p.text !== 'string') return;
+  show({ kind: 'timer', title: p.title.slice(0, 60), text: p.text.slice(0, 120), ok: 'OK' });
+});
+ipcMain.on('raise', () => raiseFor(20000));                     // タイマーが鳴ったときなど、少しのあいだ手前に出す
 ipcMain.on('quit', () => app.quit());
 
-app.on('second-instance', (_e, argv, _cwd, data) => {
-  const kind = (data && data.remind) || remindArg(argv);
-  if (kind) remindKintai(kind); else win.show();
-});
+app.on('second-instance', () => { if (win && !win.isDestroyed()) win.show(); });   // もう一度開かれたら、いまのアプリを前に出す
 
 /* ---------- メニューバー ---------- */
 function buildMenu() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'パネルを開く', click: () => { win.show(); send('open-panel'); } },
-    { label: '1時間、お知らせを止める', click: () => { settings.pausedUntil = Date.now() + 3600e3; heldKintai.clear(); dismiss(); save(); schedulePause(); pushState(); } },
-    { label: 'お知らせを再開する', click: () => { settings.pausedUntil = 0; save(); schedulePause(); pushState(); } },
     { label: 'Googleカレンダーを開く', click: () => shell.openExternal('https://calendar.google.com/') },
     { type: 'separator' },
     { label: 'Huyuuu を終了', click: () => app.quit() }
@@ -413,31 +484,44 @@ app.whenReady().then(() => {
   for (const k of Object.keys(settings.done)) if (settings.done[k] !== today()) delete settings.done[k];
 
   if (app.isPackaged) {
-    app.setLoginItemSettings({ openAtLogin: !!settings.autoLaunch });   // ログイン時の自動起動は設定で選ぶ
+    app.setLoginItemSettings({ openAtLogin: true });   // Macにログインしたら、いつも自動で起動する(やめたいときは、アプリを消すか、システム設定のログイン項目から外す)
   }
   createWindow(true);
+  let idleNow = false;
+  setInterval(() => {                                           // 2分以上、Macを触っていない間は、キャラの動きを止める(描き続けるのをやめて、CPUを使わないため)
+    let idle = false; try { idle = powerMonitor.getSystemIdleTime() >= 120; } catch (e) {}
+    if (idle !== idleNow) { idleNow = idle; send('idle', idle); }
+  }, 5000);
   let lastCur = '';
   setInterval(() => {                                           // カーソルの位置をキャラに伝える(目で追うため)
     if (!win || win.isDestroyed() || !win.isVisible()) return;
     const p = screen.getCursorScreenPoint(), b = win.getBounds(), k = Math.round(p.x - b.x) + ',' + Math.round(p.y - b.y);
     if (k !== lastCur) { lastCur = k; send('cursor', { x: p.x - b.x, y: p.y - b.y }); }
   }, 60);
-  installAgents();
-  schedulePause();
+  removeOldAgents();
+  scheduleKintai();
   scheduleReminders();
   setInterval(refreshCalendar, 10 * 60e3);                        // 予定の追加・変更を10分ごとに確認
 
+  powerMonitor.on('lock-screen', () => { idleNow = true; send('idle', true); });
+  powerMonitor.on('unlock-screen', () => { idleNow = false; send('idle', false); });
   powerMonitor.on('suspend', () => { sleptAt = Date.now(); });
   powerMonitor.on('resume', () => {
     // 寝ている間に過ぎたリマインド(30分以内)を拾う
     const now = Date.now();
     if (sleptAt) for (const r of settings.reminders) {
       const t = at(r.time).getTime();
-      const dayOk = r.daily || r.date === today();
+      const dayOk = matchDay(r, new Date());
       if (dayOk && t > sleptAt && t <= now && now - t < 30 * 60e3) fireReminder(r.id);
     }
+    if (sleptAt) for (const kind of ['in', 'out']) {                  // 寝ている間に過ぎた出勤/退勤(30分以内)も拾う
+      if (!settings.kintai[kind]) continue;
+      const [h, m] = settings[kind].split(':').map(Number);
+      const d = new Date(); d.setHours(h, m, 0, 0);
+      if (KINTAI_DAYS.includes(d.getDay()) && d.getTime() > sleptAt && d.getTime() <= now && now - d.getTime() < 30 * 60e3) remindKintai(kind);
+    }
     sleptAt = null;
-    scheduleReminders(); refreshCalendar();
+    scheduleKintai(); scheduleReminders(); refreshCalendar();
   });
 
   const icon = nativeImage.createFromPath(path.join(__dirname, 'tray.png'));
